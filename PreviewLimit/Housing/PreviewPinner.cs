@@ -44,10 +44,9 @@ public sealed unsafe class PreviewPinner : IDisposable
     // try to release it later; that call must not reach freed memory.
     private readonly HashSet<nint> released = [];
 
-    // Removed entries handed back to the game because it still pointed at them. Kept hidden, and freed
-    // by us once nothing has pointed at them for a while (after our own SetData the game never does).
+    // Removed entries handed back to the game because it still points at them (some pointers we don't
+    // know). Kept hidden until the game releases them itself; never freed by us.
     private readonly List<Pin> handedBack = [];
-    private const long HandBackGraceMs = 2000;
 
     public int HandedBackCount => handedBack.Count;
 
@@ -56,6 +55,9 @@ public sealed unsafe class PreviewPinner : IDisposable
     private readonly List<string> hookLog = [];
 
     private nint hookedVtable;
+
+    // A zone change or logout is in progress (see OnFrameworkUpdate).
+    private bool leaving;
     private Hook<DtorDelegate>? dtorHook;
     private Hook<VoidDelegate>? deinitHook;
     private Hook<VoidDelegate>? destroyPrimaryHook;
@@ -278,10 +280,12 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         PlacementController.AddSlots(slots);
 
+        // Reverse-engineered pointers can hold garbage in some states (seen in a yard), so every hop is
+        // read safely, and a slot is only listed when its address is readable.
         var world = LayoutWorld.Instance();
         if (world != null)
         {
-            var obj = *(nint*)((byte*)world + 0x40);
+            var obj = SafeMemory.ReadOrZero((nint)world + 0x40);
             if (obj != 0)
             {
                 slots.Add(new RefSlot(obj + 0x38, 0));
@@ -290,12 +294,13 @@ public sealed unsafe class PreviewPinner : IDisposable
                 // +0x1D0 points to a list whose first entry is the active preview. If this one is left
                 // on the old model, the game clears the placement controller's reference
                 // ([IndoorTerritory+0x12818]+0x5B0) and the move controls switch off.
-                var list = *(nint*)(obj + 0x1D0);
+                var list = SafeMemory.ReadOrZero(obj + 0x1D0);
                 if (list != 0)
                     slots.Add(new RefSlot(list, 0));
             }
         }
 
+        slots.RemoveAll(slot => !SafeMemory.TryRead(slot.Address, out _));
         return slots;
     }
 
@@ -308,8 +313,8 @@ public sealed unsafe class PreviewPinner : IDisposable
             if (!slot.Holds(from))
                 continue;
 
-            slot.Set(to);
-            count++;
+            if (slot.Set(to))
+                count++;
         }
 
         return count;
@@ -318,7 +323,7 @@ public sealed unsafe class PreviewPinner : IDisposable
     public void ClearHookLog() => hookLog.Clear();
 
     /// <summary>The vtable is still the one we saw first (freed or reused memory usually breaks this).</summary>
-    public static bool IsAlive(Pin pin) => *(nint*)pin.Instance == pin.Vtable;
+    public static bool IsAlive(Pin pin) => SafeMemory.ReadOrZero(pin.Instance) == pin.Vtable;
 
     public static Vector3 ReadPosition(Pin pin)
         => ((SharedGroupLayoutInstance*)pin.Instance)->Transform.Translation;
@@ -328,6 +333,36 @@ public sealed unsafe class PreviewPinner : IDisposable
     {
         var info = ((SharedGroupLayoutInstance*)pin.Instance)->StainInfo;
         return info == null ? (byte)0 : info->ChosenStainIndex;
+    }
+
+    /// <summary>
+    /// Whether the item can be dyed: its preview supports stains, and (when the agent's row id is the
+    /// item's id, checked by name) the item has a dye channel.
+    /// </summary>
+    public static bool CanDye(Pin pin)
+    {
+        if (!IsAlive(pin) || ((SharedGroupLayoutInstance*)pin.Instance)->StainInfo == null)
+            return false;
+
+        var items = Plugin.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Item>();
+        if (items.TryGetRow(pin.RowId, out var item) && item.Name.ExtractText() == pin.Name)
+            return item.DyeCount > 0;
+
+        return true;
+    }
+
+    /// <summary>Dyes a pin (0 = its default dye). A later re-preview keeps it.</summary>
+    public void SetStain(Pin pin, byte stain)
+    {
+        Plugin.Framework.RunOnFrameworkThread(() =>
+        {
+            if (!pins.Contains(pin) || !IsAlive(pin))
+                return;
+
+            ApplyStain(pin, stain);
+            if (holdPin == pin)
+                holdStain = stain;
+        });
     }
 
     /// <summary>Dyes the instance; 0 restores its default dye.</summary>
@@ -375,7 +410,7 @@ public sealed unsafe class PreviewPinner : IDisposable
             {
                 foreach (var pin in pins.ToArray())
                     RemoveEntry(pin);
-                ReleaseHandedBack(long.MaxValue, force: true);
+                ForgetHandedBack();
             }).Wait(TimeSpan.FromSeconds(5));
         }
 
@@ -387,18 +422,29 @@ public sealed unsafe class PreviewPinner : IDisposable
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        // Release owned pins as soon as a zone change or logout starts, while the layout still exists.
-        // The game doesn't know about them, so their models would otherwise stay in the scene
-        // until the game is closed.
-        if ((pins.Count > 0 || handedBack.Count > 0) && IsLeaving())
+        // Release owned pins once, as soon as a zone change or logout starts, while the layout still
+        // exists. The game doesn't know about them, so their models would otherwise stay in the scene
+        // until the game is closed. After that, don't touch game memory until the next area is loaded:
+        // the housing territory and layout are being torn down.
+        if (IsLeaving())
         {
-            Plugin.Log.Information($"PreviewLimit: leaving the area, releasing {pins.Count} pinned preview(s).");
-            foreach (var leaving in pins.ToArray())
-                RemoveEntry(leaving);
-            ReleaseHandedBack(long.MaxValue, force: true);
+            if (!leaving)
+            {
+                leaving = true;
+                if (pins.Count > 0 || handedBack.Count > 0)
+                    Plugin.Log.Information($"PreviewLimit: leaving the area, releasing {pins.Count} pinned preview(s).");
+
+                foreach (var leavingPin in pins.ToArray())
+                    RemoveEntry(leavingPin);
+                ForgetHandedBack();
+                pendingPin = null;
+                holdPin = null;
+            }
+
+            return;
         }
 
-        ReleaseHandedBack(Environment.TickCount64, force: false);
+        leaving = false;
 
         var now = Environment.TickCount64;
 
@@ -441,7 +487,11 @@ public sealed unsafe class PreviewPinner : IDisposable
             return;
         }
 
-        EnsureHooks(*(nint*)ptr);
+        var vtable = SafeMemory.ReadOrZero(ptr);
+        if (vtable == 0)
+            return;
+
+        EnsureHooks(vtable);
 
         // The allocator reused a freed address for this new preview.
         released.Remove(ptr);
@@ -466,7 +516,7 @@ public sealed unsafe class PreviewPinner : IDisposable
         if (redirected > 0)
             Plugin.Log.Information($"PreviewLimit: redirected {redirected} stale game reference(s) to the new preview 0x{ptr:X}.");
 
-        var pin = new Pin(ptr, *(nint*)ptr)
+        var pin = new Pin(ptr, vtable)
         {
             Name = AgentProbe.ReadName(),
             RowId = AgentProbe.ReadUInt(AgentProbe.RowIdOffset),
@@ -498,9 +548,11 @@ public sealed unsafe class PreviewPinner : IDisposable
             holdUntil = now + HoldMs;
             holdSteadyFrames = 0;
 
-            var freed = replaced.Owned && !IsReferencedByGame(replaced.Instance);
-            RemoveEntry(replaced);
-            LastMessage = $"Re-previewed {replaced.Name}: old copy {(freed ? "freed" : "handed back to the game (still referenced)")}.";
+            // The game keeps a pointer to the copy it previewed before and releases it again on a later
+            // preview (seen in testing, after we had already freed it). So hide it and let the game free it.
+            replaced.Owned = false;
+            DiscardLive(replaced);
+            LastMessage = $"Re-previewed {replaced.Name}: old copy hidden, handed back to the game.";
             Plugin.Log.Information($"PreviewLimit: {LastMessage} old=0x{replaced.Instance:X} new=0x{ptr:X}");
             index = Math.Min(index, pins.Count);
         }
@@ -535,8 +587,9 @@ public sealed unsafe class PreviewPinner : IDisposable
         var agentSlot = (nint*)(agent + AgentProbe.ModelPointerOffset);
         var ptr = *agentSlot;
 
-        // Only with a preview open, and only for our own re-preview: other slots can hold stale pointers.
-        if (ptr == 0 || pendingPin == null || hookedVtable == 0)
+        // Only for our own re-preview: other slots can hold stale pointers. The agent slot can be 0 at
+        // this point (the game released the current preview just before), so search regardless.
+        if (pendingPin == null || hookedVtable == 0)
             return ptr;
 
         foreach (var slot in ReferenceSlots())
@@ -545,7 +598,7 @@ public sealed unsafe class PreviewPinner : IDisposable
             if (candidate == 0 || candidate == ptr || tracked.ContainsKey(candidate) || released.Contains(candidate))
                 continue;
 
-            if (*(nint*)candidate != hookedVtable)
+            if (SafeMemory.ReadOrZero(candidate) != hookedVtable)
                 continue;
 
             Plugin.Log.Information($"PreviewLimit: new preview 0x{candidate:X} found outside the agent; updating agent +0x288.");
@@ -814,44 +867,19 @@ public sealed unsafe class PreviewPinner : IDisposable
         if (IsAlive(pin) && setActiveHook != null)
             setActiveHook.Original(pin.Instance, 0);
 
-        pin.UnreferencedSince = 0;
         if (!handedBack.Contains(pin))
             handedBack.Add(pin);
     }
 
     /// <summary>
-    /// Frees handed-back instances the game no longer points at and hasn't released itself within
-    /// <see cref="HandBackGraceMs"/>. With <paramref name="force"/> (leaving, unloading) every
-    /// unreferenced one is freed right away; referenced ones are always left to the game.
+    /// Stops tracking handed-back instances (leaving the area, unloading). The game releases them
+    /// itself; from now on its calls go through unblocked.
     /// </summary>
-    private void ReleaseHandedBack(long now, bool force)
+    private void ForgetHandedBack()
     {
-        foreach (var pin in handedBack.ToArray())
-        {
-            if (!tracked.ContainsKey(pin.Instance) || !IsAlive(pin))
-            {
-                handedBack.Remove(pin);
-                tracked.Remove(pin.Instance);
-                continue;
-            }
-
-            if (IsReferencedByGame(pin.Instance))
-            {
-                pin.UnreferencedSince = 0;
-                continue;
-            }
-
-            if (pin.UnreferencedSince == 0)
-                pin.UnreferencedSince = now;
-
-            if (!force && now - pin.UnreferencedSince < HandBackGraceMs)
-                continue;
-
-            handedBack.Remove(pin);
+        foreach (var pin in handedBack)
             tracked.Remove(pin.Instance);
-            Plugin.Log.Information($"PreviewLimit: freeing leftover {pin.Name} 0x{pin.Instance:X} the game never released.");
-            Release(pin);
-        }
+        handedBack.Clear();
     }
 
     /// <summary>
@@ -900,14 +928,14 @@ public sealed unsafe class PreviewPinner : IDisposable
     /// </summary>
     public readonly record struct RefSlot(nint Address, int Delta)
     {
-        public bool Holds(nint instance) => *(nint*)Address == instance + Delta;
+        public bool Holds(nint instance) => SafeMemory.TryRead(Address, out var value) && value == instance + Delta;
 
-        public void Set(nint instance) => *(nint*)Address = instance + Delta;
+        public bool Set(nint instance) => SafeMemory.TryWrite(Address, instance + Delta);
 
-        /// <summary>The instance this field points at, or 0 when empty.</summary>
+        /// <summary>The instance this field points at, or 0 when empty or unreadable.</summary>
         public nint Target()
         {
-            var value = *(nint*)Address;
+            var value = SafeMemory.ReadOrZero(Address);
             return value == 0 ? 0 : value - Delta;
         }
     }
@@ -931,7 +959,5 @@ public sealed unsafe class PreviewPinner : IDisposable
         /// <summary>Removed by the user while still live; let the game free it.</summary>
         public bool Discard { get; set; }
 
-        /// <summary>Handed back: when no game reference pointed at it any more (tick count), 0 while one does.</summary>
-        public long UnreferencedSince { get; set; }
     }
 }

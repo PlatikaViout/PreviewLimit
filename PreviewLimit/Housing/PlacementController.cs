@@ -35,10 +35,11 @@ public static unsafe class PlacementController
         if (housing == null)
             return 0;
 
+        // Not always a valid pointer (seen in a yard): read it safely.
         if (IsOutdoor())
-            return *(nint*)((byte*)housing->OutdoorTerritory + OutdoorOffset);
+            return SafeMemory.ReadOrZero((nint)housing->OutdoorTerritory + OutdoorOffset);
 
-        return housing->IndoorTerritory == null ? 0 : *(nint*)((byte*)housing->IndoorTerritory + IndoorOffset);
+        return housing->IndoorTerritory == null ? 0 : SafeMemory.ReadOrZero((nint)housing->IndoorTerritory + IndoorOffset);
     }
 
     /// <summary>The controller's fields that reference the current preview.</summary>
