@@ -17,6 +17,7 @@ public sealed class PinListWindow : Window, IDisposable
     private static readonly Vector4 OtherColor = new(1f, 1f, 1f, 0.6f);
 
     private readonly PreviewPinner pinner;
+    private readonly DyePalette dyes = new();
     private int selected = -1;
 
     public PinListWindow(PreviewPinner pinner)
@@ -122,8 +123,8 @@ public sealed class PinListWindow : Window, IDisposable
         for (var i = 0; i < pins.Count; i++)
         {
             var pin = pins[i];
-            // Pinned rows have only the trash button, so their name gets the pin button's space.
-            var buttons = pin.Keep ? 1 : 2;
+            // Dye and trash on every row, pin only on unpinned ones; the name gets the rest.
+            var buttons = pin.Keep ? 2 : 3;
             var labelWidth = ImGui.GetContentRegionAvail().X - buttons * (buttonWidth + style.ItemSpacing.X);
 
             // Unpinned entries are dimmed: they go away when the preview window closes.
@@ -132,6 +133,9 @@ public sealed class PinListWindow : Window, IDisposable
                 if (ImGui.Selectable($"{pin.Name}##pin{i}", i == selected, ImGuiSelectableFlags.None, new Vector2(labelWidth, 0)))
                     Select(i);
             }
+
+            ImGui.SameLine();
+            DrawDyeButton(pin, i);
 
             // Pin button only for unpinned entries; a pinned entry that isn't wanted is just deleted.
             if (!pin.Keep)
@@ -144,6 +148,38 @@ public sealed class PinListWindow : Window, IDisposable
             ImGui.SameLine();
             if (ImGuiComponents.IconButton($"##delete{i}", FontAwesomeIcon.TrashAlt))
                 pinner.Remove(pin);
+        }
+    }
+
+    /// <summary>
+    /// Dye button for a row, tinted with its current dye; greyed out when the item can't be dyed.
+    /// Opens the dye palette for that item, so it can be dyed without selecting it first.
+    /// </summary>
+    private void DrawDyeButton(PreviewPinner.Pin pin, int index)
+    {
+        var canDye = PreviewPinner.CanDye(pin);
+        var current = canDye ? PreviewPinner.ReadStain(pin) : (byte)0;
+        DyePalette.Dye dye = default;
+        var tinted = canDye && dyes.TryGet(current, out dye);
+
+        using (ImRaii.Disabled(!canDye))
+        using (ImRaii.PushColor(ImGuiCol.Text, dye.Color, tinted))
+        {
+            if (ImGuiComponents.IconButton($"##dye{index}", FontAwesomeIcon.PaintBrush))
+                ImGui.OpenPopup($"dyes{index}");
+        }
+
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(!canDye ? "Can't be dyed" : tinted ? dye.Name : "Dye");
+
+        using var popup = ImRaii.Popup($"dyes{index}");
+        if (!popup)
+            return;
+
+        if (dyes.Draw(current, out var picked))
+        {
+            pinner.SetStain(pin, picked);
+            ImGui.CloseCurrentPopup();
         }
     }
 
