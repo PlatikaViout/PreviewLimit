@@ -1,3 +1,5 @@
+using System.Threading.Tasks;
+using System.Collections.Generic;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
@@ -126,6 +128,14 @@ public sealed unsafe class PreviewDebugWindow : Window, IDisposable
         DrawHeader("Pins (manage them in /previewlimit)");
         ImGui.TextUnformatted($"hooks ready: {pinner.HooksReady}  auto-pin: {pinner.AutoPin}  handed back (hidden): {pinner.HandedBackCount}");
 
+        var autoSelect = pinner.AutoSelect;
+        if (ImGui.Checkbox("Select re-previewed item in Rotate mode", ref autoSelect))
+            pinner.AutoSelect = autoSelect;
+
+        ImGui.TextUnformatted(
+            $"SelectItem found: {HousingSelection.Available}  mode: {HousingSelection.Mode()}  state: {HousingSelection.State()}  " +
+            $"active item: 0x{HousingSelection.ActiveItem():X}");
+
         var mode = (int)pinner.Mode;
         ImGui.SetNextItemWidth(200);
         if (ImGui.Combo("Activate on select", ref mode, ["Off", "Swap game refs", "Re-preview item"]))
@@ -152,6 +162,8 @@ public sealed unsafe class PreviewDebugWindow : Window, IDisposable
                 $"pos=({p.X:F2}, {p.Y:F2}, {p.Z:F2})");
         }
 
+        DrawLayoutScan();
+
         ImGui.TextUnformatted("Calls on pinned instances:");
         ImGui.SameLine();
         if (ImGui.SmallButton("Clear##hooklog"))
@@ -165,6 +177,84 @@ public sealed unsafe class PreviewDebugWindow : Window, IDisposable
 
         foreach (var line in pinner.HookLog)
             ImGui.TextUnformatted($"  {line}");
+    }
+
+    private List<LayoutScan.Entry> layoutScan = [];
+    private volatile bool scanning;
+
+    /// <summary>Finds the vtable (framework thread), searches the heap (background), then labels the hits.</summary>
+    private void StartLayoutScan()
+    {
+        scanning = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                var vtable = Plugin.Framework.RunOnFrameworkThread(LayoutScan.FurnitureVtable).GetAwaiter().GetResult();
+                var hits = MemoryScan.FindVtable(vtable);
+                layoutScan = Plugin.Framework.RunOnFrameworkThread(() => pinner.ScanLayout(hits)).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Error(ex, "PreviewLimit: room scan failed.");
+            }
+            finally
+            {
+                scanning = false;
+            }
+        });
+    }
+
+    /// <summary>Ghost hunting: lists the preview-type instances in the room that aren't placed furniture.</summary>
+    private void DrawLayoutScan()
+    {
+        using (ImRaii.Disabled(scanning))
+        {
+            if (ImGui.Button(scanning ? "Scanning..." : "Scan room for preview copies"))
+                StartLayoutScan();
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Copy scan"))
+            ImGui.SetClipboardText(LayoutScan.Format(layoutScan));
+
+        if (layoutScan.Count == 0)
+            return;
+
+        // Only copies in the room's furniture layout; other hits are stale memory or other objects.
+        var player = Plugin.ObjectTable.LocalPlayer?.Position ?? Vector3.Zero;
+        var candidates = layoutScan
+                         .Where(e => e.Kind == "UNKNOWN" && e.Description.Contains("same layout"))
+                         .OrderBy(e => Vector3.Distance(e.Position, player))
+                         .ToList();
+
+        ImGui.TextUnformatted($"{candidates.Count} unknown copies in the room (numbered in the world, nearest first):");
+        var drawList = ImGui.GetForegroundDrawList();
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var e = candidates[i];
+            var instance = e.Instance;
+            var distance = Vector3.Distance(e.Position, player);
+            ImGui.BulletText($"#{i + 1} {distance:F1}y 0x{instance:X} {e.Flags} pos=({e.Position.X:F2}, {e.Position.Y:F2}, {e.Position.Z:F2})");
+            var hovered = ImGui.IsItemHovered();
+
+            ImGui.SameLine();
+            if (ImGui.SmallButton($"Hide##{instance:X}"))
+                Plugin.Framework.RunOnFrameworkThread(() => pinner.SetVisible(instance, false));
+            hovered |= ImGui.IsItemHovered();
+
+            ImGui.SameLine();
+            if (ImGui.SmallButton($"Show##{instance:X}"))
+                Plugin.Framework.RunOnFrameworkThread(() => pinner.SetVisible(instance, true));
+            hovered |= ImGui.IsItemHovered();
+
+            if (distance > 40 || !Plugin.GameGui.WorldToScreen(e.Position, out var screen))
+                continue;
+
+            var color = ImGui.GetColorU32(hovered ? new Vector4(1f, 0.3f, 0.3f, 1f) : new Vector4(0.3f, 0.9f, 1f, 0.9f));
+            drawList.AddCircleFilled(screen, hovered ? 7f : 4f, color);
+            drawList.AddText(screen + new Vector2(6, -8), color, $"#{i + 1}");
+        }
     }
 
     private void DrawAgentProbe()

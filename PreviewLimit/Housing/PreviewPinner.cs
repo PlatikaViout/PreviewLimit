@@ -7,6 +7,7 @@ using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Numerics;
 
 namespace PreviewLimit.Housing;
@@ -77,6 +78,10 @@ public sealed unsafe class PreviewPinner : IDisposable
     private long pendingTick;
 
     private const long LinkWindowMs = 3000;
+
+    // How long a re-preview may take to show up. The game sometimes spawns it only after ~3 s (seen in
+    // testing); giving up earlier left that copy untracked, a ghost the list could no longer remove.
+    private const long PendingWindowMs = 10000;
     private const long HoldMs = 1000;
 
     // A re-previewed instance being kept at its pin's position while the game finishes spawning it.
@@ -93,6 +98,92 @@ public sealed unsafe class PreviewPinner : IDisposable
         Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
         Plugin.ClientState.TerritoryChanged += OnTerritoryChangedCleanup;
         Plugin.Framework.Update += OnFrameworkUpdate;
+
+        // Diagnostics: log what the game selects (clicks into the world), next to the pins it touches.
+        if (HousingSelection.SelectItemAddress != 0)
+        {
+            try
+            {
+                selectItemHook = Plugin.GameInterop.HookFromAddress<SelectItemDelegate>(HousingSelection.SelectItemAddress, SelectItemDetour);
+                selectItemHook.Enable();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Warning(ex, "PreviewLimit: could not hook SelectItem (diagnostics only).");
+            }
+        }
+    }
+
+    private delegate void SelectItemDelegate(nint structure, nint item);
+
+    private Hook<SelectItemDelegate>? selectItemHook;
+
+    private void SelectItemDetour(nint structure, nint item)
+    {
+        var before = $"{HousingSelection.State()} active={Describe(HousingSelection.ActiveItem())}";
+        selectItemHook!.Original(structure, item);
+        Plugin.Log.Information(
+            $"PreviewLimit: SelectItem({Describe(item)}) by {(HousingSelection.Selecting ? "plugin" : "game")}: " +
+            $"{before} -> {HousingSelection.State()} active={Describe(HousingSelection.ActiveItem())}");
+    }
+
+    /// <summary>Diagnostics: an instance pointer with what we know about it.</summary>
+    private string Describe(nint instance)
+    {
+        if (instance == 0)
+            return "0";
+
+        if (tracked.TryGetValue(instance, out var pin))
+        {
+            var state = pin.Discard ? "handed back" : pin.Owned ? "owned" : "live";
+            var listed = pins.Contains(pin) ? string.Empty : ", unlisted";
+            return $"0x{instance:X} {pin.Name} ({state}{listed})";
+        }
+
+        if (released.Contains(instance))
+            return $"0x{instance:X} (released)";
+
+        var vtable = SafeMemory.ReadOrZero(instance);
+        return hookedVtable != 0 && vtable == hookedVtable ? $"0x{instance:X} (UNTRACKED preview)" : $"0x{instance:X} (other)";
+    }
+
+    /// <summary>
+    /// Research: every preview-type instance in the room's layout, labelled (placed furniture, ours, or
+    /// unknown = ghost candidate). Framework thread only. Empty until the first preview set up the hooks.
+    /// </summary>
+    public List<LayoutScan.Entry> ScanLayout(IReadOnlyCollection<nint> heapHits)
+    {
+        var entries = LayoutScan.Scan(hookedVtable, instance => tracked.ContainsKey(instance) || released.Contains(instance) ? Describe(instance) : null, [.. tracked.Keys], heapHits);
+        Plugin.Log.Information($"PreviewLimit layout scan:\n{LayoutScan.Format(entries)}");
+        return entries;
+    }
+
+    /// <summary>Research: SetActive on an instance, e.g. a ghost found by <see cref="ScanLayout"/>.</summary>
+    public void SetVisible(nint instance, bool visible)
+    {
+        var vtable = SafeMemory.ReadOrZero(instance);
+        if (vtable == 0 || vtable != LayoutScan.FurnitureVtable())
+            return;
+
+        // Through the original function when hooked, so our own blocking rules don't apply.
+        if (setActiveHook != null)
+            setActiveHook.Original(instance, (byte)(visible ? 1 : 0));
+        else
+            ((delegate* unmanaged<nint, byte, void>)((nint*)vtable)[VfSetActive])(instance, (byte)(visible ? 1 : 0));
+
+        Plugin.Log.Information($"PreviewLimit: {(visible ? "showed" : "hid")} {Describe(instance)}.");
+    }
+
+    /// <summary>Diagnostics: what every reference slot and the selection point at.</summary>
+    private string DescribeSlots()
+    {
+        var parts = new List<string>();
+        foreach (var slot in ReferenceSlots())
+            parts.Add($"[0x{slot.Address:X}]={Describe(slot.Target())}");
+
+        return $"mode {HousingSelection.Mode()}, state {HousingSelection.State()}, " +
+               $"active={Describe(HousingSelection.ActiveItem())}, hovered={Describe(HousingSelection.HoveredItem())}; " +
+               string.Join(" ", parts);
     }
 
     /// <summary>Raised on the framework thread when a new preview enters the list.</summary>
@@ -169,6 +260,99 @@ public sealed unsafe class PreviewPinner : IDisposable
         });
     }
 
+    /// <summary>True while <see cref="ResetPreviews"/> runs.</summary>
+    public bool Resetting => resetting;
+
+    private volatile bool resetting;
+
+    // Flags1 of a top-level preview copy (and of the plugin's pins). Copies with other values in the
+    // furniture layout (0x0A, 0x1A, ...) sit inside placed furniture and must not be touched.
+    private const byte PreviewFlags1 = 0x0C;
+
+    /// <summary>
+    /// Removes every pin, then hides every preview copy left in the room that nothing knows about any
+    /// more: ghosts from missed re-previews, and old copies the game never freed. They are found by
+    /// searching memory for the furniture vtable (<see cref="MemoryScan"/>), which takes a few seconds.
+    /// Placed furniture, the house itself and the game's current preview are never touched.
+    /// </summary>
+    public System.Threading.Tasks.Task ResetPreviews()
+    {
+        if (resetting)
+            return System.Threading.Tasks.Task.CompletedTask;
+
+        resetting = true;
+        return System.Threading.Tasks.Task.Run(() =>
+        {
+            try
+            {
+                var vtable = Plugin.Framework.RunOnFrameworkThread(() =>
+                {
+                    foreach (var pin in pins.ToArray())
+                        RemoveEntry(pin);
+                    return LayoutScan.FurnitureVtable();
+                }).GetAwaiter().GetResult();
+
+                if (vtable == 0)
+                    return;
+
+                var hits = MemoryScan.FindVtable(vtable);
+                Plugin.Framework.RunOnFrameworkThread(() => HideGhosts(hits, vtable)).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.Error(ex, "PreviewLimit: reset failed.");
+            }
+            finally
+            {
+                resetting = false;
+            }
+        });
+    }
+
+    private void HideGhosts(List<nint> hits, nint vtable)
+    {
+        if (IsLeaving())
+            return;
+
+        var furniture = LayoutScan.FurnitureInstances();
+        var layouts = new HashSet<nint>();
+        foreach (var f in furniture)
+            layouts.Add((nint)((ILayoutInstance*)f)->Layout);
+
+        // The game's current preview is still in use: leave it alone.
+        var keep = new HashSet<nint>(furniture);
+        foreach (var slot in ReferenceSlots())
+            keep.Add(slot.Target());
+
+        var hidden = 0;
+        var skipped = new Dictionary<byte, int>();
+        foreach (var hit in hits)
+        {
+            if (keep.Contains(hit) || SafeMemory.ReadOrZero(hit) != vtable)
+                continue;
+
+            var instance = (SharedGroupLayoutInstance*)hit;
+            if (!layouts.Contains((nint)instance->Layout))
+                continue;
+
+            if (instance->Flags1 != PreviewFlags1)
+            {
+                skipped[instance->Flags1] = skipped.GetValueOrDefault(instance->Flags1) + 1;
+                continue;
+            }
+
+            if (setActiveHook != null)
+                setActiveHook.Original(hit, 0);
+            else
+                ((delegate* unmanaged<nint, byte, void>)((nint*)vtable)[VfSetActive])(hit, 0);
+            hidden++;
+        }
+
+        LastMessage = hidden == 0 ? "Reset: no leftover previews found." : $"Reset: hid {hidden} leftover preview(s).";
+        Plugin.Log.Information($"PreviewLimit: {LastMessage} Skipped copies inside furniture by flags: " +
+                               string.Join(", ", skipped.Select(kv => $"f1={kv.Key:X2} x{kv.Value}")));
+    }
+
     /// <summary>How selecting a pin hands it to the game's own move/rotate controls.</summary>
     public ActivationMode Mode { get; set; } = ActivationMode.Repreview;
 
@@ -221,6 +405,7 @@ public sealed unsafe class PreviewPinner : IDisposable
             pendingYaw = ReadYaw(pin);
             pendingStain = ReadStain(pin);
             pendingTick = Environment.TickCount64;
+            Plugin.Log.Information($"PreviewLimit: before re-preview of {pin.Name}: {DescribeSlots()}");
 
             var ok = tracker.CallSetData(source);
             LastMessage = $"Re-preview {pin.Name}: SetData -> {ok}, dye {pendingStain}";
@@ -418,6 +603,7 @@ public sealed unsafe class PreviewPinner : IDisposable
         deinitHook?.Dispose();
         destroyPrimaryHook?.Dispose();
         setActiveHook?.Dispose();
+        selectItemHook?.Dispose();
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -448,10 +634,10 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         var now = Environment.TickCount64;
 
-        if (pendingPin != null && now - pendingTick > LinkWindowMs)
+        if (pendingPin != null && now - pendingTick > PendingWindowMs)
         {
             LastMessage = $"Re-preview of {pendingPin.Name} was not detected.";
-            Plugin.Log.Warning($"PreviewLimit: {LastMessage}");
+            Plugin.Log.Warning($"PreviewLimit: {LastMessage} {DescribeSlots()}");
             pendingPin = null;
         }
 
@@ -522,13 +708,20 @@ public sealed unsafe class PreviewPinner : IDisposable
             RowId = AgentProbe.ReadUInt(AgentProbe.RowIdOffset),
             Keep = AutoPin,
         };
-        if (lastSetData is { } args && now - lastSetDataTick < LinkWindowMs)
+        // A SetData call (by the game, e.g. a new catalog preview) after our re-preview that isn't ours
+        // means this new instance is that item, not the re-preview.
+        var otherSetData = pendingPin != null && lastSetData is { } last && lastSetDataTick >= pendingTick && last != pendingPin.Source;
+
+        if (lastSetData is { } args && (now - lastSetDataTick < LinkWindowMs || (pendingPin != null && args == pendingPin.Source)))
             pin.Source = args;
         lastSetData = null;
 
         var index = pins.Count;
-        if (pendingPin is { } replaced && now - pendingTick < LinkWindowMs && pins.Contains(replaced))
+        if (pendingPin is { } replaced && !otherSetData && now - pendingTick < PendingWindowMs && pins.Contains(replaced))
         {
+            if (now - pendingTick > LinkWindowMs)
+                Plugin.Log.Information($"PreviewLimit: re-preview of {replaced.Name} showed up late, after {now - pendingTick} ms.");
+
             // Our re-preview: the new preview stands in for the pin it replaces.
             pin.Name = replaced.Name;
             pin.RowId = replaced.RowId;
@@ -647,7 +840,32 @@ public sealed unsafe class PreviewPinner : IDisposable
             ApplyStain(holdPin, holdStain);
     }
 
-    private void EndHold() => holdPin = null;
+    /// <summary>
+    /// Whether a re-previewed item is selected for the vanilla controls once it sits in its spot, as if
+    /// clicked. Only in Rotate mode: in Move mode a selected item follows the cursor.
+    /// </summary>
+    public bool AutoSelect { get; set; } = true;
+
+    /// <summary>Raised (framework thread) after a re-previewed item was selected for the vanilla controls.</summary>
+    public event Action<Pin>? ItemSelected;
+
+    private void EndHold()
+    {
+        var pin = holdPin;
+        holdPin = null;
+
+        if (!AutoSelect || pin == null || !pins.Contains(pin) || !IsAlive(pin))
+            return;
+
+        if (HousingSelection.Mode() != HousingSelection.LayoutMode.Rotate || HousingSelection.ActiveItem() == pin.Instance)
+            return;
+
+        if (HousingSelection.Select(pin.Instance))
+        {
+            Plugin.Log.Information($"PreviewLimit: selected {pin.Name} for rotating (state {HousingSelection.State()}).");
+            ItemSelected?.Invoke(pin);
+        }
+    }
 
     // Frames the re-previewed item must stay in place before the hold ends early.
     private const int HoldSteadyFrames = 5;

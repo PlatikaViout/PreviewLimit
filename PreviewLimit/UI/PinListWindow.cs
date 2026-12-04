@@ -18,6 +18,10 @@ public sealed class PinListWindow : Window, IDisposable
 
     private readonly PreviewPinner pinner;
     private readonly DyePalette dyes = new();
+
+    // Set when an item was selected for the vanilla controls: the game only gets the mouse and keyboard
+    // once no plugin window has focus.
+    private volatile bool releaseFocus;
     private int selected = -1;
 
     public PinListWindow(PreviewPinner pinner)
@@ -27,6 +31,8 @@ public sealed class PinListWindow : Window, IDisposable
 
         Size = new Vector2(320, 380);
         SizeCondition = ImGuiCond.FirstUseEver;
+
+        pinner.ItemSelected += _ => releaseFocus = true;
 
         // Select each new pin so it can be adjusted right away.
         pinner.PinAdded += pin =>
@@ -78,6 +84,12 @@ public sealed class PinListWindow : Window, IDisposable
             selected = pins.Count - 1;
 
         DrawWorldMarkers();
+
+        if (releaseFocus)
+        {
+            releaseFocus = false;
+            ImGui.SetWindowFocus((string?)null);
+        }
     }
 
     private void DrawToolbar()
@@ -87,14 +99,16 @@ public sealed class PinListWindow : Window, IDisposable
             pinner.AutoPin = autoPin;
 
         ImGui.SameLine();
-        ImGui.BeginDisabled(pinner.Pins.Count == 0);
-        if (ImGui.Button("Remove all"))
+        ImGui.BeginDisabled(pinner.Resetting);
+        if (ImGui.Button(pinner.Resetting ? "Resetting..." : "Reset previews"))
         {
-            pinner.RemoveAll();
+            pinner.ResetPreviews();
             selected = -1;
         }
 
         ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Removes every preview, including stray copies left in the room.");
     }
 
     private void DrawList()

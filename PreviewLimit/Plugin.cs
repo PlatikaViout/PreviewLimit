@@ -43,6 +43,9 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService]
     internal static IDataManager DataManager { get; private set; } = null!;
 
+    [PluginService]
+    internal static ISigScanner SigScanner { get; private set; } = null!;
+
     public readonly WindowSystem WindowSystem = new("PreviewLimit");
 
     private readonly PreviewTracker previewTracker;
