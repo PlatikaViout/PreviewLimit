@@ -21,10 +21,15 @@ PreviewLimit is a Dalamud plugin that lifts the housing furnishing preview from 
 
 ## Installation
 
-Build the plugin (see Development), then in game:
+Add this URL in Dalamud settings:
 
-1. `/xlsettings → Experimental → Dev Plugin Locations`, add the path to `PreviewLimit\bin\x64\Release\PreviewLimit\PreviewLimit.dll`.
-2. Open `/xlplugins`, go to **Dev Tools**, and enable **PreviewLimit**.
+`/xlsettings → Experimental → Custom Repositories`
+
+```text
+https://raw.githubusercontent.com/PlatikaViout/xiv-tools/main/pluginmaster.json
+```
+
+Then open `/xlplugins`, search for **PreviewLimit**, and install.
 
 ## Development
 
