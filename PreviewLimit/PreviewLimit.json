@@ -1,0 +1,13 @@
+{
+    "Name": "Plati's PreviewLimit",
+    "Author": "Plati",
+    "Punchline": "Preview more than one furnishing at a time.",
+    "Description": "Lifts the housing furnishing preview limit so several catalog items can be previewed in your house or yard at once.",
+    "ApplicableVersion": "any",
+    "Tags": [
+        "housing",
+        "furniture",
+        "preview",
+        "plati"
+    ]
+}
