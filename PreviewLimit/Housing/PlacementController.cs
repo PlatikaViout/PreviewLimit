@@ -5,7 +5,8 @@ namespace PreviewLimit.Housing;
 
 /// <summary>
 /// The housing placement/move controller: the object the game's own move/rotate controls act through.
-/// It references the current preview, so its fields count as game references (found with RefScanner).
+/// It references the current preview, so its fields count as game references (found by searching memory for the preview pointer;
+/// the tool is on the repository's research branch).
 /// <list type="bullet">
 /// <item>Indoors: [IndoorTerritory+0x12818], preview at +0x5B0.</item>
 /// <item>Outdoors (yards): [OutdoorTerritory+0x6818], preview at +0x2A0, +0x308, +0x340 and +0x370, and

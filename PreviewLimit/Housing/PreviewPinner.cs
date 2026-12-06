@@ -32,8 +32,6 @@ public sealed unsafe class PreviewPinner : IDisposable
     private const int VfDestroyPrimary = 28;
     private const int VfSetActive = 63;
 
-    private const int MaxLog = 50;
-
     private delegate nint DtorDelegate(nint self, byte freeFlags);
     private delegate void VoidDelegate(nint self);
     private delegate void SetActiveDelegate(nint self, byte active);
@@ -49,11 +47,8 @@ public sealed unsafe class PreviewPinner : IDisposable
     // know). Kept hidden until the game releases them itself; never freed by us.
     private readonly List<Pin> handedBack = [];
 
-    public int HandedBackCount => handedBack.Count;
-
     // The instance we are destroying ourselves right now; hooks let its calls through.
     private nint releasing;
-    private readonly List<string> hookLog = [];
 
     private nint hookedVtable;
 
@@ -98,92 +93,6 @@ public sealed unsafe class PreviewPinner : IDisposable
         Plugin.ClientState.TerritoryChanged += OnTerritoryChanged;
         Plugin.ClientState.TerritoryChanged += OnTerritoryChangedCleanup;
         Plugin.Framework.Update += OnFrameworkUpdate;
-
-        // Diagnostics: log what the game selects (clicks into the world), next to the pins it touches.
-        if (HousingSelection.SelectItemAddress != 0)
-        {
-            try
-            {
-                selectItemHook = Plugin.GameInterop.HookFromAddress<SelectItemDelegate>(HousingSelection.SelectItemAddress, SelectItemDetour);
-                selectItemHook.Enable();
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log.Warning(ex, "PreviewLimit: could not hook SelectItem (diagnostics only).");
-            }
-        }
-    }
-
-    private delegate void SelectItemDelegate(nint structure, nint item);
-
-    private Hook<SelectItemDelegate>? selectItemHook;
-
-    private void SelectItemDetour(nint structure, nint item)
-    {
-        var before = $"{HousingSelection.State()} active={Describe(HousingSelection.ActiveItem())}";
-        selectItemHook!.Original(structure, item);
-        Plugin.Log.Information(
-            $"PreviewLimit: SelectItem({Describe(item)}) by {(HousingSelection.Selecting ? "plugin" : "game")}: " +
-            $"{before} -> {HousingSelection.State()} active={Describe(HousingSelection.ActiveItem())}");
-    }
-
-    /// <summary>Diagnostics: an instance pointer with what we know about it.</summary>
-    private string Describe(nint instance)
-    {
-        if (instance == 0)
-            return "0";
-
-        if (tracked.TryGetValue(instance, out var pin))
-        {
-            var state = pin.Discard ? "handed back" : pin.Owned ? "owned" : "live";
-            var listed = pins.Contains(pin) ? string.Empty : ", unlisted";
-            return $"0x{instance:X} {pin.Name} ({state}{listed})";
-        }
-
-        if (released.Contains(instance))
-            return $"0x{instance:X} (released)";
-
-        var vtable = SafeMemory.ReadOrZero(instance);
-        return hookedVtable != 0 && vtable == hookedVtable ? $"0x{instance:X} (UNTRACKED preview)" : $"0x{instance:X} (other)";
-    }
-
-    /// <summary>
-    /// Research: every preview-type instance in the room's layout, labelled (placed furniture, ours, or
-    /// unknown = ghost candidate). Framework thread only. Empty until the first preview set up the hooks.
-    /// </summary>
-    public List<LayoutScan.Entry> ScanLayout(IReadOnlyCollection<nint> heapHits)
-    {
-        var entries = LayoutScan.Scan(hookedVtable, instance => tracked.ContainsKey(instance) || released.Contains(instance) ? Describe(instance) : null, [.. tracked.Keys], heapHits);
-        Plugin.Log.Information($"PreviewLimit layout scan:\n{LayoutScan.Format(entries)}");
-        return entries;
-    }
-
-    /// <summary>Research: SetActive on an instance, e.g. a ghost found by <see cref="ScanLayout"/>.</summary>
-    public void SetVisible(nint instance, bool visible)
-    {
-        var vtable = SafeMemory.ReadOrZero(instance);
-        if (vtable == 0 || vtable != LayoutScan.FurnitureVtable())
-            return;
-
-        // Through the original function when hooked, so our own blocking rules don't apply.
-        if (setActiveHook != null)
-            setActiveHook.Original(instance, (byte)(visible ? 1 : 0));
-        else
-            ((delegate* unmanaged<nint, byte, void>)((nint*)vtable)[VfSetActive])(instance, (byte)(visible ? 1 : 0));
-
-        Plugin.Log.Information($"PreviewLimit: {(visible ? "showed" : "hid")} {Describe(instance)}.");
-    }
-
-    /// <summary>Diagnostics: what every reference slot and the selection point at.</summary>
-    private string DescribeSlots()
-    {
-        var parts = new List<string>();
-        foreach (var slot in ReferenceSlots())
-            parts.Add($"[0x{slot.Address:X}]={Describe(slot.Target())}");
-
-        return $"mode {HousingSelection.Mode()}, state {HousingSelection.State()}, " +
-               $"active={Describe(HousingSelection.ActiveItem())}, hovered={Describe(HousingSelection.HoveredItem())}; " +
-               string.Join(" ", parts);
     }
 
     /// <summary>Raised on the framework thread when a new preview enters the list.</summary>
@@ -197,11 +106,6 @@ public sealed unsafe class PreviewPinner : IDisposable
 
     public IReadOnlyList<Pin> Pins => pins;
 
-    public IReadOnlyList<string> HookLog => hookLog;
-
-    public string LastMessage { get; private set; } = string.Empty;
-
-    /// <summary>Whether new previews start out pinned.</summary>
     /// <summary>
     /// Whether new previews start out pinned. Turning it on also pins the items that aren't yet;
     /// turning it off leaves pinned items alone (unpinning them would make them vanish on the next preview).
@@ -240,22 +144,11 @@ public sealed unsafe class PreviewPinner : IDisposable
         }
     }
 
-    public bool HooksReady => hookedVtable != 0;
-
     public void Remove(Pin pin)
     {
         Plugin.Framework.RunOnFrameworkThread(() =>
         {
             if (pins.Contains(pin))
-                RemoveEntry(pin);
-        });
-    }
-
-    public System.Threading.Tasks.Task RemoveAll()
-    {
-        return Plugin.Framework.RunOnFrameworkThread(() =>
-        {
-            foreach (var pin in pins.ToArray())
                 RemoveEntry(pin);
         });
     }
@@ -289,7 +182,7 @@ public sealed unsafe class PreviewPinner : IDisposable
                 {
                     foreach (var pin in pins.ToArray())
                         RemoveEntry(pin);
-                    return LayoutScan.FurnitureVtable();
+                    return Furniture.Vtable();
                 }).GetAwaiter().GetResult();
 
                 if (vtable == 0)
@@ -314,7 +207,7 @@ public sealed unsafe class PreviewPinner : IDisposable
         if (IsLeaving())
             return;
 
-        var furniture = LayoutScan.FurnitureInstances();
+        var furniture = Furniture.Instances();
         var layouts = new HashSet<nint>();
         foreach (var f in furniture)
             layouts.Add((nint)((ILayoutInstance*)f)->Layout);
@@ -348,26 +241,9 @@ public sealed unsafe class PreviewPinner : IDisposable
             hidden++;
         }
 
-        LastMessage = hidden == 0 ? "Reset: no leftover previews found." : $"Reset: hid {hidden} leftover preview(s).";
-        Plugin.Log.Information($"PreviewLimit: {LastMessage} Skipped copies inside furniture by flags: " +
+        var message = hidden == 0 ? "Reset: no leftover previews found." : $"Reset: hid {hidden} leftover preview(s).";
+        Plugin.Log.Information($"PreviewLimit: {message} Skipped copies inside furniture by flags: " +
                                string.Join(", ", skipped.Select(kv => $"f1={kv.Key:X2} x{kv.Value}")));
-    }
-
-    /// <summary>How selecting a pin hands it to the game's own move/rotate controls.</summary>
-    public ActivationMode Mode { get; set; } = ActivationMode.Repreview;
-
-    /// <summary>Selects how a pin is made the game's active preview.</summary>
-    public void Activate(Pin pin)
-    {
-        switch (Mode)
-        {
-            case ActivationMode.Repreview:
-                Repreview(pin);
-                break;
-            case ActivationMode.SwapReferences:
-                SwapReferences(pin);
-                break;
-        }
     }
 
     /// <summary>
@@ -376,18 +252,18 @@ public sealed unsafe class PreviewPinner : IDisposable
     /// moved to the pin's position, takes the pin's place in the list, and the old copy is freed.
     /// Only while a preview is open.
     /// </summary>
-    private void Repreview(Pin pin)
+    public void Activate(Pin pin)
     {
         Plugin.Framework.RunOnFrameworkThread(() =>
         {
             if (!pins.Contains(pin) || !IsAlive(pin) || pendingPin != null)
                 return;
 
-            var agent = AgentProbe.Agent;
-            var current = agent == null ? 0 : *(nint*)(agent + AgentProbe.ModelPointerOffset);
+            var agent = PreviewAgent.Agent;
+            var current = agent == null ? 0 : *(nint*)(agent + PreviewAgent.ModelPointerOffset);
             if (current == 0)
             {
-                LastMessage = "Open a preview first.";
+                Plugin.Log.Debug("PreviewLimit: re-preview needs an open preview.");
                 return;
             }
 
@@ -396,7 +272,7 @@ public sealed unsafe class PreviewPinner : IDisposable
 
             if (pin.Source is not { } source)
             {
-                LastMessage = $"{pin.Name}: no preview data recorded.";
+                Plugin.Log.Warning($"PreviewLimit: {pin.Name}: no preview data recorded.");
                 return;
             }
 
@@ -405,53 +281,17 @@ public sealed unsafe class PreviewPinner : IDisposable
             pendingYaw = ReadYaw(pin);
             pendingStain = ReadStain(pin);
             pendingTick = Environment.TickCount64;
-            Plugin.Log.Information($"PreviewLimit: before re-preview of {pin.Name}: {DescribeSlots()}");
 
             var ok = tracker.CallSetData(source);
-            LastMessage = $"Re-preview {pin.Name}: SetData -> {ok}, dye {pendingStain}";
-            Plugin.Log.Information($"PreviewLimit: {LastMessage} ({source})");
+            Plugin.Log.Information($"PreviewLimit: re-preview {pin.Name}: SetData -> {ok}, dye {pendingStain} ({source})");
             if (!ok)
                 pendingPin = null;
         });
     }
 
     /// <summary>
-    /// Makes <paramref name="pin"/> the game's current preview so its own move/rotate controls act on
-    /// it: every known reference to the current preview is pointed at the pin, and the agent's
-    /// transform is set to the pin's so the controls start from where it is.
-    /// The previously active instance stays in the list, owned by us.
-    /// Only works while a preview is open (the agent has a model).
-    /// </summary>
-    private void SwapReferences(Pin pin)
-    {
-        Plugin.Framework.RunOnFrameworkThread(() =>
-        {
-            if (!pins.Contains(pin) || !IsAlive(pin))
-                return;
-
-            var agent = AgentProbe.Agent;
-            if (agent == null)
-                return;
-
-            var current = *(nint*)(agent + AgentProbe.ModelPointerOffset);
-            if (current == 0 || current == pin.Instance)
-                return;
-
-            // Both now live outside the game's normal lifecycle: block any release the game attempts.
-            if (tracked.TryGetValue(current, out var outgoing))
-                outgoing.Owned = true;
-            pin.Owned = true;
-
-            *(Vector3*)(agent + AgentProbe.TransformOffset) = ReadPosition(pin);
-            *(float*)(agent + AgentProbe.TransformOffset + 0x10) = ReadYaw(pin);
-
-            var swapped = ReplaceReferences(current, pin.Instance);
-            LastMessage = $"Activated {pin.Name} ({swapped} refs).";
-        });
-    }
-
-    /// <summary>
-    /// Places where the game references its current preview instance (found with RefScanner):
+    /// Places where the game references its current preview instance (found by searching memory for it;
+    /// the tool is on the repository's research branch):
     /// agent +0x288, the placement/move controller's fields (see PlacementController),
     /// [LayoutWorld+0x40]+0x38 / +0x88, and [[LayoutWorld+0x40]+0x1D0]+0x0.
     /// </summary>
@@ -459,9 +299,9 @@ public sealed unsafe class PreviewPinner : IDisposable
     {
         var slots = new List<RefSlot>();
 
-        var agent = AgentProbe.Agent;
+        var agent = PreviewAgent.Agent;
         if (agent != null)
-            slots.Add(new RefSlot((nint)(agent + AgentProbe.ModelPointerOffset), 0));
+            slots.Add(new RefSlot((nint)(agent + PreviewAgent.ModelPointerOffset), 0));
 
         PlacementController.AddSlots(slots);
 
@@ -504,8 +344,6 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         return count;
     }
-
-    public void ClearHookLog() => hookLog.Clear();
 
     /// <summary>The vtable is still the one we saw first (freed or reused memory usually breaks this).</summary>
     public static bool IsAlive(Pin pin) => SafeMemory.ReadOrZero(pin.Instance) == pin.Vtable;
@@ -575,12 +413,6 @@ public sealed unsafe class PreviewPinner : IDisposable
         return yaw;
     }
 
-    public static string ReadFlags(Pin pin)
-    {
-        var inst = (ILayoutInstance*)pin.Instance;
-        return $"f1={inst->Flags1:X2} f2={inst->Flags2:X2} f3={inst->Flags3:X2}";
-    }
-
     public void Dispose()
     {
         Plugin.Framework.Update -= OnFrameworkUpdate;
@@ -603,7 +435,6 @@ public sealed unsafe class PreviewPinner : IDisposable
         deinitHook?.Dispose();
         destroyPrimaryHook?.Dispose();
         setActiveHook?.Dispose();
-        selectItemHook?.Dispose();
     }
 
     private void OnFrameworkUpdate(IFramework framework)
@@ -636,8 +467,7 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         if (pendingPin != null && now - pendingTick > PendingWindowMs)
         {
-            LastMessage = $"Re-preview of {pendingPin.Name} was not detected.";
-            Plugin.Log.Warning($"PreviewLimit: {LastMessage} {DescribeSlots()}");
+            Plugin.Log.Warning($"PreviewLimit: re-preview of {pendingPin.Name} was not detected.");
             pendingPin = null;
         }
 
@@ -668,8 +498,8 @@ public sealed unsafe class PreviewPinner : IDisposable
         {
             // Live entry: the name may arrive a little after the model. Only take it while the agent
             // still shows the item this entry was created for.
-            if (!existing.Owned && !existing.Discard && AgentProbe.ReadUInt(AgentProbe.RowIdOffset) == existing.RowId)
-                existing.Name = AgentProbe.ReadName();
+            if (!existing.Owned && !existing.Discard && PreviewAgent.ReadUInt(PreviewAgent.RowIdOffset) == existing.RowId)
+                existing.Name = PreviewAgent.ReadName();
             return;
         }
 
@@ -704,8 +534,8 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         var pin = new Pin(ptr, vtable)
         {
-            Name = AgentProbe.ReadName(),
-            RowId = AgentProbe.ReadUInt(AgentProbe.RowIdOffset),
+            Name = PreviewAgent.ReadName(),
+            RowId = PreviewAgent.ReadUInt(PreviewAgent.RowIdOffset),
             Keep = AutoPin,
         };
         // A SetData call (by the game, e.g. a new catalog preview) after our re-preview that isn't ours
@@ -745,8 +575,7 @@ public sealed unsafe class PreviewPinner : IDisposable
             // preview (seen in testing, after we had already freed it). So hide it and let the game free it.
             replaced.Owned = false;
             DiscardLive(replaced);
-            LastMessage = $"Re-previewed {replaced.Name}: old copy hidden, handed back to the game.";
-            Plugin.Log.Information($"PreviewLimit: {LastMessage} old=0x{replaced.Instance:X} new=0x{ptr:X}");
+            Plugin.Log.Information($"PreviewLimit: re-previewed {replaced.Name}: old copy hidden, handed back to the game. old=0x{replaced.Instance:X} new=0x{ptr:X}");
             index = Math.Min(index, pins.Count);
         }
 
@@ -773,11 +602,11 @@ public sealed unsafe class PreviewPinner : IDisposable
     /// </summary>
     private nint FindCurrentPreview()
     {
-        var agent = AgentProbe.Agent;
+        var agent = PreviewAgent.Agent;
         if (agent == null)
             return 0;
 
-        var agentSlot = (nint*)(agent + AgentProbe.ModelPointerOffset);
+        var agentSlot = (nint*)(agent + PreviewAgent.ModelPointerOffset);
         var ptr = *agentSlot;
 
         // Only for our own re-preview: other slots can hold stale pointers. The agent slot can be 0 at
@@ -840,12 +669,6 @@ public sealed unsafe class PreviewPinner : IDisposable
             ApplyStain(holdPin, holdStain);
     }
 
-    /// <summary>
-    /// Whether a re-previewed item is selected for the vanilla controls once it sits in its spot, as if
-    /// clicked. Only in Rotate mode: in Move mode a selected item follows the cursor.
-    /// </summary>
-    public bool AutoSelect { get; set; } = true;
-
     /// <summary>Raised (framework thread) after a re-previewed item was selected for the vanilla controls.</summary>
     public event Action<Pin>? ItemSelected;
 
@@ -854,9 +677,11 @@ public sealed unsafe class PreviewPinner : IDisposable
         var pin = holdPin;
         holdPin = null;
 
-        if (!AutoSelect || pin == null || !pins.Contains(pin) || !IsAlive(pin))
+        if (pin == null || !pins.Contains(pin) || !IsAlive(pin))
             return;
 
+        // A re-previewed item is selected for the vanilla controls once it sits in its spot, as if
+        // clicked. Only in Rotate mode: in Move mode a selected item follows the cursor.
         if (HousingSelection.Mode() != HousingSelection.LayoutMode.Rotate || HousingSelection.ActiveItem() == pin.Instance)
             return;
 
@@ -880,11 +705,11 @@ public sealed unsafe class PreviewPinner : IDisposable
     /// <summary>Puts the live preview at a position: the instance and the agent's transform, which the game's controls use.</summary>
     private static void PlaceLive(Pin pin, Vector3 position, float yaw)
     {
-        var agent = AgentProbe.Agent;
+        var agent = PreviewAgent.Agent;
         if (agent != null)
         {
-            *(Vector3*)(agent + AgentProbe.TransformOffset) = position;
-            *(float*)(agent + AgentProbe.TransformOffset + 0x10) = yaw;
+            *(Vector3*)(agent + PreviewAgent.TransformOffset) = position;
+            *(float*)(agent + PreviewAgent.TransformOffset + 0x10) = yaw;
         }
 
         var transform = ((SharedGroupLayoutInstance*)pin.Instance)->Transform;
@@ -984,7 +809,7 @@ public sealed unsafe class PreviewPinner : IDisposable
     {
         if (OnGameRelease(self))
         {
-            Log("Dtor", self, $"freeFlags={freeFlags}");
+            LogBlocked("Dtor", self, $"freeFlags={freeFlags}");
             return self;
         }
 
@@ -995,7 +820,7 @@ public sealed unsafe class PreviewPinner : IDisposable
     {
         if (OnGameRelease(self))
         {
-            Log("Deinit", self, string.Empty);
+            LogBlocked("Deinit", self, string.Empty);
             return;
         }
 
@@ -1006,7 +831,7 @@ public sealed unsafe class PreviewPinner : IDisposable
     {
         if (self != releasing && tracked.TryGetValue(self, out var pin) && pin.Owned)
         {
-            Log("DestroyPrimary", self, string.Empty);
+            LogBlocked("DestroyPrimary", self, string.Empty);
             return;
         }
 
@@ -1019,22 +844,15 @@ public sealed unsafe class PreviewPinner : IDisposable
         if (self != releasing && tracked.TryGetValue(self, out var pin) &&
             ((active == 0 && pin.Owned) || (active != 0 && pin.Discard)))
         {
-            Log("SetActive", self, $"active={active != 0}");
+            LogBlocked("SetActive", self, $"active={active != 0}");
             return;
         }
 
         setActiveHook!.Original(self, active);
     }
 
-    private void Log(string function, nint self, string details)
-    {
-        var line = $"{DateTime.Now:HH:mm:ss.fff} {function}(0x{self:X}) {details} -> BLOCKED";
-        hookLog.Add(line);
-        if (hookLog.Count > MaxLog)
-            hookLog.RemoveAt(0);
-
-        Plugin.Log.Debug($"PreviewLimit: {line}");
-    }
+    private static void LogBlocked(string function, nint self, string details)
+        => Plugin.Log.Debug($"PreviewLimit: {function}(0x{self:X}) {details} -> BLOCKED");
 
     /// <summary>
     /// Removes a pin from the list. A pin the game still references (the active preview) is never
@@ -1131,13 +949,6 @@ public sealed unsafe class PreviewPinner : IDisposable
 
         // Only now block late releases from the game's hidden reference.
         released.Add(pin.Instance);
-    }
-
-    public enum ActivationMode
-    {
-        Off,
-        SwapReferences,
-        Repreview,
     }
 
     /// <summary>

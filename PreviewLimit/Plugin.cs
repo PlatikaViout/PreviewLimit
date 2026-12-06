@@ -50,9 +50,7 @@ public sealed class Plugin : IDalamudPlugin
 
     private readonly PreviewTracker previewTracker;
     private readonly PreviewPinner previewPinner;
-    private readonly AgentEventLogger agentEvents;
     private readonly PinListWindow pinListWindow;
-    private readonly PreviewDebugWindow debugWindow;
 
     // The list was opened automatically by preview mode, so it closes with it.
     private bool pinListOpenedByPreview;
@@ -61,16 +59,13 @@ public sealed class Plugin : IDalamudPlugin
     {
         previewTracker = new PreviewTracker();
         previewPinner = new PreviewPinner(previewTracker);
-        agentEvents = new AgentEventLogger();
         pinListWindow = new PinListWindow(previewPinner);
-        debugWindow = new PreviewDebugWindow(previewTracker, new SnapshotDiff(), previewPinner, agentEvents);
 
         WindowSystem.AddWindow(pinListWindow);
-        WindowSystem.AddWindow(debugWindow);
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Open the pinned previews list. \"/previewlimit debug\" opens the research window."
+            HelpMessage = "Open the pinned previews list."
         });
 
         // Like the game's preview window: open with preview mode, close with it, unless the user had
@@ -102,19 +97,14 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandName);
 
         WindowSystem.RemoveAllWindows();
-        debugWindow.Dispose();
         pinListWindow.Dispose();
         previewPinner.Dispose();
-        agentEvents.Dispose();
         previewTracker.Dispose();
     }
 
     private void OnCommand(string command, string args)
     {
-        if (args.Trim().Equals("debug", StringComparison.OrdinalIgnoreCase))
-            debugWindow.Toggle();
-        else
-            ToggleList();
+        ToggleList();
     }
 
     /// <summary>Opened by hand: the list stays open when preview mode ends.</summary>

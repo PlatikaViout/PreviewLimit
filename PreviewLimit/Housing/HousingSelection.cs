@@ -27,21 +27,6 @@ public static unsafe class HousingSelection
 
     private static readonly delegate* unmanaged<nint, nint, void> SelectItemFn = Resolve();
 
-    public static bool Available => SelectItemFn != null;
-
-    /// <summary>SelectItem's address, for hooking (0 if not found).</summary>
-    public static nint SelectItemAddress => (nint)SelectItemFn;
-
-    /// <summary>True while <see cref="Select"/> is calling the game (to tell our calls from clicks).</summary>
-    public static bool Selecting { get; private set; }
-
-    /// <summary>+0x10: the item under the cursor.</summary>
-    public static nint HoveredItem()
-    {
-        var structure = Structure();
-        return structure == 0 ? 0 : SafeMemory.ReadOrZero(structure + 0x10);
-    }
-
     private static delegate* unmanaged<nint, nint, void> Resolve()
     {
         try
@@ -94,18 +79,10 @@ public static unsafe class HousingSelection
         if (SelectItemFn == null || structure == 0 || instance == 0)
             return false;
 
-        Selecting = true;
-        try
-        {
-            SelectItemFn(structure, instance);
+        SelectItemFn(structure, instance);
 
-            if (State() == ItemState.SoftSelect && ActiveItem() == instance)
-                SelectItemFn(structure, instance);
-        }
-        finally
-        {
-            Selecting = false;
-        }
+        if (State() == ItemState.SoftSelect && ActiveItem() == instance)
+            SelectItemFn(structure, instance);
 
         return true;
     }

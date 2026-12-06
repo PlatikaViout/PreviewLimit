@@ -5,8 +5,8 @@ using System.Runtime.InteropServices;
 namespace PreviewLimit.Housing;
 
 /// <summary>
-/// Research helper for ghosts: finds every place in the game's heap that starts with a given vtable,
-/// i.e. every live object of that class. Preview copies and placed furniture share one vtable, and a
+/// Finds every place in the game's heap that starts with a given vtable, i.e. every live object of
+/// that class. Used by Reset previews to find preview copies nothing references any more. Preview copies and placed furniture share one vtable, and a
 /// released instance gets its base class vtable back, so a match is (almost always) a live instance.
 /// Only reads (ReadProcessMemory), so it can run off the framework thread; takes a few seconds.
 /// </summary>
